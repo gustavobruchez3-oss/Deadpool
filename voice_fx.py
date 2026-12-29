@@ -1,9 +1,8 @@
 """Pós-processamento da voz clonada: tira o timbre 'de vocoder' do XTTS.
 
-Cadeia: grave quente (shelf 160Hz), tira lama (400Hz), presença de dublagem
-(2.6kHz), doma o brilho metálico do XTTS (4.3k e shelf 7.5k), de-esser,
-compressor suave, saturação de fita (tanh) e micro-reflexões de sala pra voz
-não soar seca/robotizada. Streaming-friendly: mantém estado entre chunks.
+Cadeia: grave quente (shelf 150Hz), corpo/peito em 750Hz, doma a presença
+nasalada (2.8k) e o brilho metálico do vocoder (5.5k), de-esser, compressor
+suave, saturação de fita (tanh) e cauda difusa mínima. Streaming-friendly.
 """
 import numpy as np
 from scipy.signal import butter, firwin, lfilter, sosfilt
@@ -75,11 +74,12 @@ def _peak(sr: float, freq: float, gain_db: float, q: float = 0.9) -> np.ndarray:
 def _build_sos(sr: float) -> np.ndarray:
     rows = [
         butter(2, 65.0 / (sr / 2.0), btype="highpass", output="sos")[0],
-        _shelf(sr, 160.0, 2.5, low=True),
-        _peak(sr, 400.0, -2.0, q=1.0),
-        _peak(sr, 2600.0, 2.0, q=0.9),
-        _peak(sr, 4300.0, -1.5, q=1.2),
-        _shelf(sr, 7500.0, -3.0, low=False),
+        # "match EQ": curva média dos 6 clipes reais do Deadpool vs. saída do XTTS
+        _shelf(sr, 150.0, 1.5, low=True),
+        _peak(sr, 750.0, 3.5, q=0.6),       # corpo/peito que o XTTS não tem
+        _peak(sr, 2800.0, -1.5, q=0.9),     # tira presença nasalada
+        _peak(sr, 5500.0, -2.5, q=0.8),     # tira o brilho metálico do vocoder
+        _shelf(sr, 9000.0, -1.0, low=False),
     ]
     return np.vstack(rows)
 
@@ -92,12 +92,13 @@ class StreamFX:
         # de-esser: banda alta >5.5k
         self.hi_sos = butter(2, 5500.0 / (sr / 2.0), btype="highpass", output="sos")
         self.hi_zi = np.zeros((self.hi_sos.shape[0], 2), dtype=np.float64)
-        # micro-reflexões de sala (~sala pequena): 11ms, 19ms, 29ms
-        ir = np.zeros(int(0.032 * sr) + 1, dtype=np.float64)
-        for ms, g in ((11.0, 0.10), (19.0, -0.07), (29.0, 0.05)):
-            ir[int(ms * sr / 1000.0)] = g
-        self.ir = ir
-        self.ir_zi = np.zeros(len(ir) - 1, dtype=np.float64)
+        # difusão mínima (sala curta, densa e sem pente): 8ms..25ms de cauda suave
+        rng = np.random.default_rng(7)
+        n_tail = int(0.022 * sr)
+        tail = rng.standard_normal(n_tail) * np.exp(-np.linspace(0, 6, n_tail))
+        self.ir = np.concatenate([np.zeros(int(0.008 * sr)), tail]) * 0.035
+        self.ir[0] = 0.0
+        self.ir_zi = np.zeros(len(self.ir) - 1, dtype=np.float64)
         self.env = 0.0
         self.hi_env = 0.0
         self.gain = 1.0
@@ -145,10 +146,10 @@ class StreamFX:
                 out[i : i + hseg.size] -= hseg - hs
 
         out *= 1.22
-        # saturação de fita suave (harmônicos quentes)
-        out = np.tanh(out * 1.12) / 1.12
+        # saturação MUITO suave: só limita picos e aquece de leve
+        out = np.tanh(out * 1.05) / 1.05
 
-        # reflexões de sala discretas
+        # cauda difusa bem baixa (tira o "seco de laboratório" sem comb filter)
         refl, self.ir_zi = lfilter(self.ir, [1.0], out, zi=self.ir_zi)
         out = out + refl
 
