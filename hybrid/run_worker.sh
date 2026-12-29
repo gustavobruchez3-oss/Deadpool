@@ -9,8 +9,9 @@ if ! grep -q '^WORKER_KEY=' voz_deadpool/discord_bot/.env; then
   exit 1
 fi
 
-pids=$(ps -W 2>/dev/null | grep -i 'hybrid/worker.py' | awk '{print $4}')
-for p in $pids; do taskkill //F //T //PID "$p" >/dev/null 2>&1 || true; done
+# ps -W do Git Bash não mostra a linha de comando; usa WMI via PowerShell pra achar só o worker
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -like '*hybrid/worker.py*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >/dev/null 2>&1 || true
+sleep 1
 
 (nohup voz_deadpool/.venv/Scripts/python.exe -u voz_deadpool/hybrid/worker.py > voz_deadpool/hybrid/worker.log 2>&1 & disown)
 sleep 2
