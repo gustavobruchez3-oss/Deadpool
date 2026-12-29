@@ -1,0 +1,15 @@
+services:
+  bot:
+    build:
+      context: ..
+      dockerfile: hybrid/Dockerfile
+    container_name: deadpool-bot
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - ../discord_bot/.env.vps
+    volumes:
+      - bot_audio:/app/discord_bot/audio_out
+
+volumes:
+  bot_audio:

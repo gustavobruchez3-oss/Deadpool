@@ -1,0 +1,13 @@
+.venv
+dataset
+separated
+raw
+refs
+testes
+discord_bot/.env
+discord_bot/bot.log
+discord_bot/audio_out
+discord_bot/__pycache__
+hybrid/worker.log
+**/__pycache__
+*.wav

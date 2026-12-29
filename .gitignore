@@ -1,0 +1,21 @@
+# segredos
+.env
+.env.vps
+*.env
+
+# modelos/ambientes
+.venv/
+__pycache__/
+*.pyc
+
+# áudio pesado / gerado
+raw/
+separated/
+testes/
+audio_out/
+*.log
+**/voice_debug/
+
+# sistema
+.DS_Store
+Thumbs.db
