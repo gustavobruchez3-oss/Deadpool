@@ -21,10 +21,10 @@ else:
 
 SPEAKER = SPEAKERS[0]
 COND_LEN = int(os.getenv("CLONE_COND_LEN", "30"))
-TEMP = float(os.getenv("CLONE_TEMPERATURE", "0.62"))
+TEMP = float(os.getenv("CLONE_TEMPERATURE", "0.68"))
 TOP_K = int(os.getenv("CLONE_TOP_K", "50"))
 TOP_P = float(os.getenv("CLONE_TOP_P", "0.85"))
-REP_PEN = float(os.getenv("CLONE_REP_PEN", "1.5"))
+REP_PEN = float(os.getenv("CLONE_REP_PEN", "2.2"))
 
 _lock = threading.Lock()
 _tts = None
@@ -58,10 +58,23 @@ def _get_latents():
 
 
 def warmup() -> None:
-    """Carrega modelo + latentes antes da primeira fala (evita ~20s no primeiro reply)."""
+    """Carrega modelo + latentes e faz uma inferência curta (aquece kernels CUDA)."""
     with _lock:
-        _get_model()
-        _get_latents()
+        tts = _get_model()
+        gpt_cond_latent, speaker_embedding = _get_latents()
+        try:
+            model = tts.synthesizer.tts_model
+            model.inference(
+                text="Oi.",
+                language="pt",
+                gpt_cond_latent=gpt_cond_latent,
+                speaker_embedding=speaker_embedding,
+                max_new_tokens=16,
+                enable_text_splitting=False,
+                **_params(),
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[xtts] warmup infer falhou: {e!r}", flush=True)
 
 
 def _params() -> dict:
@@ -93,10 +106,16 @@ def stream(text: str):
             speaker_embedding=speaker_embedding,
             **_params(),
         )
+        # trava de segurança contra loop do GPT (áudio 2x maior que o texto pediria)
+        max_samples = int(max(3.5, len(text) * 0.16 + 2.0) * 24000)
+        total = 0
         for ch in chunks:
             if isinstance(ch, torch.Tensor):
                 ch = ch.detach().cpu().numpy()
+            total += len(ch)
             yield fx.process(ch)
+            if total >= max_samples:
+                break
 
 
 def synthesize(text: str, out_path: str) -> None:

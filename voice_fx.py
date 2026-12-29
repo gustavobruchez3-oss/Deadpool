@@ -15,9 +15,18 @@ class UpSampler2x:
     def __init__(self):
         self.h = (firwin(65, 0.45, window=("kaiser", 7.0)) * 2.0).astype(np.float64)
         self.zi = np.zeros(len(self.h) - 1, dtype=np.float64)
+        self.carry = np.zeros(0, dtype=np.float64)
 
     def process(self, chunk) -> np.ndarray:
         x = np.asarray(chunk, dtype=np.float64).reshape(-1)
+        if self.carry.size:
+            x = np.concatenate([self.carry, x])
+            self.carry = np.zeros(0, dtype=np.float64)
+        if x.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        if x.size % 2:
+            self.carry = x[-1:]
+            x = x[:-1]
         if x.size == 0:
             return np.zeros(0, dtype=np.float32)
         up = np.zeros(x.size * 2, dtype=np.float64)

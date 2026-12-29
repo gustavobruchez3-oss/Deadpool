@@ -90,7 +90,7 @@ python -u discord_bot/bot.py
 - Pós-processamento (`voice_fx.py`): HPF 65 Hz, shelf +2,5 dB em 160 Hz, corte em 400 Hz,
   presença em 2,6 kHz, corte em 4,3 kHz e shelf −3 dB em 7,5 kHz, de-esser dinâmico, compressor
   2,2:1, saturação `tanh` suave e micro-reflexões de sala (11/19/29 ms).
-- Ajustes por env: `CLONE_TEMPERATURE` (0.62), `CLONE_TOP_P` (0.85), `CLONE_REP_PEN` (1.5),
+- Ajustes por env: `CLONE_TEMPERATURE` (0.68), `CLONE_TOP_P` (0.85), `CLONE_REP_PEN` (2.2),
   `CLONE_COND_LEN` (30), `CLONE_REFS` (lista de wavs separada por vírgula).
 
 ## Modo híbrido (VPS + GPU em casa)
