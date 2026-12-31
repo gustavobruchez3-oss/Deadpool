@@ -10,9 +10,25 @@ import aiohttp
 BASE = os.getenv("REMOTE_WORKER_URL", "").strip().rstrip("/")
 KEY = os.getenv("WORKER_KEY", "")
 
+_session: aiohttp.ClientSession | None = None
+
 
 def enabled() -> bool:
     return bool(BASE)
+
+
+def _get_session() -> aiohttp.ClientSession:
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession()
+    return _session
+
+
+async def close() -> None:
+    global _session
+    if _session is not None and not _session.closed:
+        await _session.close()
+    _session = None
 
 
 def _headers(extra: dict | None = None) -> dict:
@@ -22,27 +38,42 @@ def _headers(extra: dict | None = None) -> dict:
     return h
 
 
-async def health() -> bool:
+async def _check(r: aiohttp.ClientResponse) -> None:
+    if r.status < 400:
+        return
     try:
-        async with aiohttp.ClientSession() as s:
-            async with s.get(
-                f"{BASE}/health", headers=_headers(), timeout=aiohttp.ClientTimeout(total=5)
-            ) as r:
-                return r.status == 200
-    except Exception:
+        body = (await r.text())[:300]
+    except Exception:  # noqa: BLE001
+        body = ""
+    raise RuntimeError(f"worker HTTP {r.status}: {body}")
+
+
+async def health() -> bool:
+    """True quando o worker responde e já terminou o warmup (workers antigos não têm 'warm')."""
+    try:
+        async with _get_session().get(
+            f"{BASE}/health", headers=_headers(), timeout=aiohttp.ClientTimeout(total=5)
+        ) as r:
+            if r.status != 200:
+                return False
+            try:
+                data = await r.json()
+            except Exception:  # noqa: BLE001
+                return True
+            return bool(data.get("warm", True))
+    except Exception:  # noqa: BLE001
         return False
 
 
 async def stt(pcm: bytes) -> str:
-    async with aiohttp.ClientSession() as s:
-        async with s.post(
-            f"{BASE}/stt",
-            data=pcm,
-            headers=_headers({"Content-Type": "application/octet-stream"}),
-            timeout=aiohttp.ClientTimeout(total=60),
-        ) as r:
-            r.raise_for_status()
-            data = await r.json()
+    async with _get_session().post(
+        f"{BASE}/stt",
+        data=pcm,
+        headers=_headers({"Content-Type": "application/octet-stream"}),
+        timeout=aiohttp.ClientTimeout(total=60),
+    ) as r:
+        await _check(r)
+        data = await r.json()
     return (data.get("text") or "").strip()
 
 
@@ -55,42 +86,39 @@ async def chat(
         "user": user_msg,
         "max_tokens": max_tokens,
     }
-    async with aiohttp.ClientSession() as s:
-        async with s.post(
-            f"{BASE}/brain",
-            json=payload,
-            headers=_headers(),
-            timeout=aiohttp.ClientTimeout(total=120),
-        ) as r:
-            r.raise_for_status()
-            data = await r.json()
+    async with _get_session().post(
+        f"{BASE}/brain",
+        json=payload,
+        headers=_headers(),
+        timeout=aiohttp.ClientTimeout(total=120),
+    ) as r:
+        await _check(r)
+        data = await r.json()
     return (data.get("reply") or "").strip()
 
 
 async def synthesize(text: str, out_path: str) -> None:
-    async with aiohttp.ClientSession() as s:
-        async with s.post(
-            f"{BASE}/tts",
-            json={"text": text},
-            headers=_headers(),
-            timeout=aiohttp.ClientTimeout(total=120),
-        ) as r:
-            r.raise_for_status()
-            data = await r.read()
+    async with _get_session().post(
+        f"{BASE}/tts",
+        json={"text": text},
+        headers=_headers(),
+        timeout=aiohttp.ClientTimeout(total=120),
+    ) as r:
+        await _check(r)
+        data = await r.read()
     with open(out_path, "wb") as f:
         f.write(data)
 
 
 async def tts_stream(parts: list[str]):
     """Async generator: yield de chunks PCM 48k stereo s16le prontos pro Discord."""
-    async with aiohttp.ClientSession() as s:
-        async with s.post(
-            f"{BASE}/tts_stream",
-            json={"parts": parts},
-            headers=_headers(),
-            timeout=aiohttp.ClientTimeout(total=120, sock_read=60),
-        ) as r:
-            r.raise_for_status()
-            async for chunk in r.content.iter_chunked(3840 * 4):
-                if chunk:
-                    yield chunk
+    async with _get_session().post(
+        f"{BASE}/tts_stream",
+        json={"parts": parts},
+        headers=_headers(),
+        timeout=aiohttp.ClientTimeout(total=120, sock_read=60),
+    ) as r:
+        await _check(r)
+        async for chunk in r.content.iter_chunked(3840 * 4):
+            if chunk:
+                yield chunk

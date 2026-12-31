@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env", override=True)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+log = logging.getLogger("deadpool")
 try:
     _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -35,8 +36,13 @@ import voice
 SYSTEM = (ROOT / "persona_deadpool_full.txt").read_text(encoding="utf-8")
 
 MAX_HISTORY = 16
+MAX_TEXT = int(os.getenv("MAX_TEXT_CHARS", "600"))
+TEXT_REPLY_LIMIT = 1900
 histories: dict[int, list[dict]] = defaultdict(list)
 bridges: dict[int, object] = {}  # guild_id -> VoiceBridge
+_join_locks: dict[int, asyncio.Lock] = {}
+_chat_locks: dict[int, asyncio.Lock] = {}
+_bootstrapped = False
 
 intents = discord.Intents.default()
 # O intent privilegiado so e ligado se estiver habilitado no portal (env).
@@ -46,7 +52,7 @@ client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
 
 
-def trim(ch_id: int, user_msg: str, reply: str) -> None:
+def _trim(ch_id: int, user_msg: str, reply: str) -> None:
     h = histories[ch_id]
     h.append({"role": "user", "content": user_msg})
     h.append({"role": "assistant", "content": reply})
@@ -56,18 +62,34 @@ def trim(ch_id: int, user_msg: str, reply: str) -> None:
 
 async def answer(ch_id: int, text: str) -> str:
     reply = await brain.chat(SYSTEM, histories[ch_id], text)
-    trim(ch_id, text, reply)
+    _trim(ch_id, text, reply)
     return reply
 
 
+def _default_text_channel(guild: discord.Guild):
+    return guild.system_channel or next(
+        (c for c in guild.text_channels if c.permissions_for(guild.me).send_messages), None
+    )
+
+
+async def _sync_guild(g: discord.Guild) -> None:
+    try:
+        tree.copy_global_to(guild=g)
+        await tree.sync(guild=g)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[sync] falhou em %s: %r", g.name, e)
+
+
 async def _sync_commands() -> None:
-    for g in client.guilds:
-        try:
-            tree.copy_global_to(guild=g)
-            await tree.sync(guild=g)
-        except Exception as e:
-            print(f"[sync] falhou em {g.name}: {e!r}", flush=True)
-    print("slash commands sincronizados", flush=True)
+    for g in list(client.guilds):
+        await _sync_guild(g)
+    log.info("slash commands sincronizados")
+
+
+@client.event
+async def on_guild_join(guild: discord.Guild) -> None:
+    log.info("entrei no servidor %s", guild.name)
+    await _sync_guild(guild)
 
 
 async def _preload() -> None:
@@ -76,37 +98,92 @@ async def _preload() -> None:
 
     if remote.enabled():
         t = time.monotonic()
-        for _ in range(60):
+        wait_s = max(5, int(os.getenv("BOOT_WAIT_S", "90")))
+        for _ in range(wait_s):
             if await remote.health():
-                print(f"[boot] worker remoto ok em {time.monotonic() - t:.1f}s", flush=True)
+                log.info("[boot] worker remoto pronto em %.1fs", time.monotonic() - t)
                 return
             await asyncio.sleep(1)
-        print("[boot] worker remoto nao respondeu em 60s", flush=True)
+        log.warning("[boot] worker remoto não ficou pronto em %ss", wait_s)
         return
 
-    def _warm():
+    def _warm() -> None:
         t = time.monotonic()
         try:
             import voice_channel
 
             voice_channel.get_whisper()
-            print(f"[boot] whisper pronto em {time.monotonic() - t:.1f}s", flush=True)
+            log.info("[boot] whisper pronto em %.1fs", time.monotonic() - t)
         except Exception as e:  # noqa: BLE001
-            print(f"[boot] warmup whisper falhou: {e!r}", flush=True)
+            log.warning("[boot] warmup whisper falhou: %r", e)
+        if voice.TTS_MODE != "xtts":
+            return
         t = time.monotonic()
         try:
             voice.warmup_sync()
-            print(f"[boot] xtts pronto em {time.monotonic() - t:.1f}s", flush=True)
+            log.info("[boot] xtts pronto em %.1fs", time.monotonic() - t)
         except Exception as e:  # noqa: BLE001
-            print(f"[boot] warmup xtts falhou: {e!r}", flush=True)
+            log.warning("[boot] warmup xtts falhou: %r", e)
 
     await asyncio.to_thread(_warm)
 
 
+async def _connect_bridge(guild: discord.Guild, channel, text_channel):
+    """Conecta o bot no canal (com lock por guild pra evitar join duplicado)."""
+    import voice_channel
+
+    lock = _join_locks.setdefault(guild.id, asyncio.Lock())
+    async with lock:
+        current = bridges.get(guild.id)
+        if current is not None and current.vc.is_connected():
+            return current
+        vc = await channel.connect(cls=voice_recv.VoiceRecvClient)
+        try:
+            bridge = voice_channel.VoiceBridge(client, vc, text_channel)
+            bridge.start()
+        except Exception:
+            try:
+                await vc.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        bridges[guild.id] = bridge
+        return bridge
+
+
+async def _close_bridge(bridge) -> None:
+    vc = getattr(bridge, "vc", None)
+    close = getattr(bridge, "close", None)
+    if close is not None:
+        try:
+            await close()
+        except Exception as e:  # noqa: BLE001
+            log.warning("[vc] erro fechando bridge: %r", e)
+    if vc is None:
+        return
+    try:
+        if vc.is_playing():
+            vc.stop()
+    except Exception as e:  # noqa: BLE001
+        log.warning("[vc] erro parando audio: %r", e)
+    try:
+        if vc.is_connected():
+            await vc.disconnect()
+    except Exception as e:  # noqa: BLE001
+        log.warning("[vc] erro desconectando: %r", e)
+
+
 @client.event
 async def on_ready() -> None:
-    print(f"logado como {client.user}", flush=True)
-    await client.change_presence(activity=discord.Game("chutando a quarta parede"))
+    global _bootstrapped
+    log.info("logado como %s", client.user)
+    try:
+        await client.change_presence(activity=discord.Game("chutando a quarta parede"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("presenca falhou: %r", e)
+    if _bootstrapped:
+        return
+    _bootstrapped = True
     asyncio.create_task(_sync_commands())
     asyncio.create_task(_boot_join())
 
@@ -114,31 +191,24 @@ async def on_ready() -> None:
 async def _boot_join() -> None:
     # aquece Whisper/XTTS primeiro; só entra na call quando já dá pra responder rápido
     await _preload()
+    if os.getenv("VC_BOOT_JOIN", "1") != "1":
+        return
     # entra sozinho no boot só se já tiver alguém na call (nunca em call vazia)
     for g in client.guilds:
-        if g.id in bridges:
+        current = bridges.get(g.id)
+        if current is not None and current.vc.is_connected():
             continue
         target = next((c for c in g.voice_channels if any(not m.bot for m in c.members)), None)
         if target is None:
             continue
         try:
-            import voice_channel
-
-            text_ch = g.system_channel or next(
-                (c for c in g.text_channels if c.permissions_for(g.me).send_messages), None
-            )
-            vc = await target.connect(cls=voice_recv.VoiceRecvClient)
-            bridge = voice_channel.VoiceBridge(client, vc, text_ch)
-            bridge.start()
-            bridges[g.id] = bridge
-            print(f"[vc] conectei no boot em {target.name}", flush=True)
-        except Exception as e:
-            print(f"[vc] falha no join do boot: {e!r}", flush=True)
+            await _connect_bridge(g, target, _default_text_channel(g))
+            log.info("[vc] conectei no boot em %s", target.name)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[vc] falha no join do boot: %r", e)
 
 
 async def _join(interaction: discord.Interaction) -> None:
-    import voice_channel
-
     guild = interaction.guild
     if guild is None:
         await interaction.response.send_message("isso só funciona num servidor, campeão.", ephemeral=True)
@@ -147,16 +217,20 @@ async def _join(interaction: discord.Interaction) -> None:
     if not voice_state or not voice_state.channel:
         await interaction.response.send_message("entra num canal de voz primeiro, cobaia.", ephemeral=True)
         return
-    if guild.id in bridges:
+    current = bridges.get(guild.id)
+    if current is not None and current.vc.is_connected():
         await interaction.response.send_message("já tô na call. usa `/sai` se quiser me mandar embora.", ephemeral=True)
         return
 
     await interaction.response.defer()
     channel = voice_state.channel
-    vc = await channel.connect(cls=voice_recv.VoiceRecvClient)
-    bridge = voice_channel.VoiceBridge(client, vc, interaction.channel)
-    bridge.start()
-    bridges[guild.id] = bridge
+    text_ch = interaction.channel if callable(getattr(interaction.channel, "send", None)) else None
+    try:
+        await _connect_bridge(guild, channel, text_ch or _default_text_channel(guild))
+    except Exception as e:  # noqa: BLE001
+        log.warning("[vc] falha no /entra: %r", e)
+        await interaction.followup.send("deu ruim pra entrar na call. confere minhas permissões e tenta de novo.")
+        return
     await interaction.followup.send(f"bora pro {channel.name}. segura que lá vou eu.")
 
 
@@ -167,16 +241,7 @@ async def _leave(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("não tô em call nenhuma, bobão.", ephemeral=True)
         return
     await interaction.response.defer()
-    try:
-        bridge.sink.cleanup()
-    except Exception:
-        pass
-    try:
-        if bridge.vc.is_playing():
-            bridge.vc.stop()
-        await bridge.vc.disconnect()
-    except Exception:
-        pass
+    await _close_bridge(bridge)
     await interaction.followup.send("tô vazando. fui.")
 
 
@@ -193,9 +258,23 @@ async def slash_sai(interaction: discord.Interaction) -> None:
 @tree.command(name="voz", description="Gera um áudio com a voz clonada do Deadpool")
 @app_commands.describe(texto="O que o Deadpool deve falar")
 async def slash_voz(interaction: discord.Interaction, texto: str) -> None:
+    texto = texto.strip()
+    if not texto:
+        await interaction.response.send_message("manda um texto de verdade, campeão.", ephemeral=True)
+        return
+    if len(texto) > MAX_TEXT:
+        await interaction.response.send_message(
+            f"texto grande demais (máx. {MAX_TEXT} caracteres).", ephemeral=True
+        )
+        return
     await interaction.response.defer(thinking=True)
-    wav = await voice.synthesize(texto, tag=f"i{interaction.id}")
-    await interaction.followup.send(file=discord.File(wav, filename="deadpool.wav"))
+    try:
+        wav = await voice.synthesize(texto, tag=f"i{interaction.id}")
+        with open(wav, "rb") as f:
+            await interaction.followup.send(file=discord.File(f, filename="deadpool.wav"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("[voz] /voz falhou: %r", e)
+        await interaction.followup.send("me embananei gerando esse áudio. tenta de novo em uns segundos.")
 
 
 @tree.command(name="falar", description="Deadpool fala em voz alta no canal em que está")
@@ -206,10 +285,22 @@ async def slash_falar(interaction: discord.Interaction, texto: str) -> None:
     if not bridge or not bridge.vc.is_connected():
         await interaction.response.send_message("não tô em call nenhuma. usa `/entra` antes.", ephemeral=True)
         return
+    texto = texto.strip()
+    if not texto:
+        await interaction.response.send_message("fala alguma coisa, né.", ephemeral=True)
+        return
+    if len(texto) > MAX_TEXT:
+        await interaction.response.send_message(
+            f"texto grande demais (máx. {MAX_TEXT} caracteres).", ephemeral=True
+        )
+        return
     await interaction.response.defer()
-    wav = await voice.synthesize(texto, tag=f"f{interaction.id}")
-    await bridge._play(wav)
-    await interaction.followup.send("falei.", ephemeral=True)
+    try:
+        await bridge.speak(texto)
+        await interaction.followup.send("falei.", ephemeral=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[voz] /falar falhou: %r", e)
+        await interaction.followup.send("não consegui falar agora. olha o log aí.", ephemeral=True)
 
 
 TRIGGER_WORDS = ("deadpool", "dedpool", "dead pool", "didi pool", "dédi")
@@ -223,6 +314,8 @@ TRIGGER_WORDS = ("deadpool", "dedpool", "dead pool", "didi pool", "dédi")
     ]
 )
 async def slash_chamada(interaction: discord.Interaction, modo: app_commands.Choice[str]) -> None:
+    import voice_channel
+
     voice_channel.set_reply_all(modo.value == "todos")
     if modo.value == "todos":
         msg = "agora eu respondo tudo na call. fodam-se."
@@ -241,7 +334,7 @@ async def on_message(msg: discord.Message) -> None:
         text = text.replace(f"<@{m.id}>", "").replace(f"<@!{m.id}>", "")
     text = text.strip()
     where = msg.guild.name if msg.guild else "DM"
-    print(f"[msg] {where} #{getattr(msg.channel, 'name', 'dm')} | {msg.author}: {text!r}", flush=True)
+    log.info("[msg] %s #%s | %s: %r", where, getattr(msg.channel, "name", "dm"), msg.author, text)
 
     low = text.lower()
     if low.startswith("!voz"):
@@ -249,9 +342,17 @@ async def on_message(msg: discord.Message) -> None:
         if not spoken:
             await msg.reply("manda o texto depois do `!voz`, campeão. tipo: `!voz bom dia, verme`")
             return
-        async with msg.channel.typing():
-            wav = await voice.synthesize(spoken, tag=f"m{msg.id}")
-            await msg.reply(file=discord.File(wav, filename="deadpool.wav"))
+        if len(spoken) > MAX_TEXT:
+            await msg.reply(f"texto grande demais (máx. {MAX_TEXT} caracteres).")
+            return
+        try:
+            async with msg.channel.typing():
+                wav = await voice.synthesize(spoken, tag=f"m{msg.id}")
+                with open(wav, "rb") as f:
+                    await msg.reply(file=discord.File(f, filename="deadpool.wav"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("[voz] !voz falhou: %r", e)
+            await msg.reply("me embananei gerando esse áudio. tenta de novo em uns segundos.")
         return
 
     addressed = client.user in msg.mentions or isinstance(msg.channel, discord.DMChannel)
@@ -264,44 +365,60 @@ async def on_message(msg: discord.Message) -> None:
     if not addressed or not text:
         return
 
-    async with msg.channel.typing():
-        reply = await answer(msg.channel.id, text)
-    await msg.reply(reply)
+    if len(text) > MAX_TEXT:
+        text = text[:MAX_TEXT].rsplit(" ", 1)[0] or text[:MAX_TEXT]
+
+    lock = _chat_locks.setdefault(msg.channel.id, asyncio.Lock())
+    async with lock:
+        async with msg.channel.typing():
+            try:
+                reply = await answer(msg.channel.id, text)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[msg] cérebro falhou: %r", e)
+                reply = None
+        if reply:
+            await msg.reply(reply[:TEXT_REPLY_LIMIT])
+        else:
+            await msg.reply("deu curto-circuito no meu cérebro aqui. tenta de novo em uns segundos.")
 
 
 @client.event
 async def on_voice_state_update(member, before, after) -> None:
-    if member.bot and member.id == client.user.id and after.channel is None and member.guild:
-        bridge = bridges.pop(member.guild.id, None)
-        if bridge:
-            try:
-                bridge.sink.cleanup()
-            except Exception:
-                pass
+    if member.id == client.user.id:
+        if after.channel is None and member.guild:
+            bridge = bridges.pop(member.guild.id, None)
+            if bridge:
+                await _close_bridge(bridge)
         return
     # entra sozinho quando alguem entra/troca pra call (ignore mute/deafen)
     if member.bot or after.channel is None or member.guild is None or before.channel == after.channel:
         return
     guild = member.guild
-    if guild.id in bridges or os.getenv("VC_AUTO_JOIN", "1") != "1":
+    current = bridges.get(guild.id)
+    if (current is not None and current.vc.is_connected()) or os.getenv("VC_AUTO_JOIN", "1") != "1":
         return
     try:
-        import voice_channel
-
-        text_ch = guild.system_channel or next(
-            (c for c in guild.text_channels if c.permissions_for(guild.me).send_messages), None
-        )
-        vc = await after.channel.connect(cls=voice_recv.VoiceRecvClient)
-        bridge = voice_channel.VoiceBridge(client, vc, text_ch)
-        bridge.start()
-        bridges[guild.id] = bridge
-        print(f"[vc] auto-entrei em {after.channel.name}", flush=True)
-    except Exception as e:
-        print(f"[vc] falha no auto-join: {e!r}", flush=True)
+        await _connect_bridge(guild, after.channel, _default_text_channel(guild))
+        log.info("[vc] auto-entrei em %s", after.channel.name)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[vc] falha no auto-join: %r", e)
 
 
-if __name__ == "__main__":
+async def _run() -> None:
     token = os.getenv("DISCORD_TOKEN", "")
     if not token:
         raise SystemExit("DISCORD_TOKEN ausente — coloca no .env")
-    asyncio.run(client.start(token))
+    if not remote.enabled() and not brain.configured():
+        raise SystemExit("OPENAI_API_KEY ausente — coloca no .env (ou configure REMOTE_WORKER_URL)")
+    try:
+        await client.start(token)
+    finally:
+        await brain.close()
+        await remote.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        pass
