@@ -5,6 +5,8 @@ raw
 refs
 testes
 discord_bot/.env
+discord_bot/.env.*
+*.env
 discord_bot/bot.log
 discord_bot/audio_out
 discord_bot/__pycache__

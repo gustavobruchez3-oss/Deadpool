@@ -6,25 +6,43 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 os.environ.setdefault("COQUI_TOS_AGREED", "1")
 
-# Várias referências limpas do Deadpool (latentes multi-clip = timbre muito mais fiel).
-_DEFAULT_REFS = [
-    ROOT / "refs" / "dp_multiref" / f
-    for f in ("clip_039.wav", "clip_031.wav", "clip_025.wav", "clip_033.wav", "clip_050.wav", "clip_074.wav")
-]
+# Referências do Deadpool: primeiro a pasta limpa/ranqueada (build_refs.py), depois a
+# multi-ref antiga e, por último, um clipe solto do dataset.
+def _dir_refs(path: Path) -> list[Path]:
+    if not path.is_dir():
+        return []
+    manifest = path / "refs.txt"
+    if manifest.is_file():
+        names = [ln.strip() for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        refs = [path / n for n in names if (path / n).is_file()]
+        if refs:
+            return refs
+    return sorted(path.glob("clip_*.wav"))
+
+
 _env_refs = os.getenv("CLONE_REFS", "").strip()
+_env_dir = os.getenv("CLONE_REF_DIR", "").strip()
 if _env_refs:
     SPEAKERS = [ROOT / p.strip() for p in _env_refs.replace(";", ",").split(",") if p.strip()]
-elif all(p.exists() for p in _DEFAULT_REFS):
-    SPEAKERS = _DEFAULT_REFS
+elif _env_dir and _dir_refs(ROOT / _env_dir):
+    SPEAKERS = _dir_refs(ROOT / _env_dir)
+elif _dir_refs(ROOT / "refs" / "dp_match"):
+    SPEAKERS = _dir_refs(ROOT / "refs" / "dp_match")
+elif _dir_refs(ROOT / "refs" / "dp_multiref"):
+    SPEAKERS = _dir_refs(ROOT / "refs" / "dp_multiref")
 else:
     SPEAKERS = [ROOT / "dataset" / os.getenv("CLONE_REF", "clip_033.wav")]
 
 SPEAKER = SPEAKERS[0]
 COND_LEN = int(os.getenv("CLONE_COND_LEN", "30"))
+COND_CHUNK_LEN = int(os.getenv("CLONE_COND_CHUNK_LEN", "6"))
 TEMP = float(os.getenv("CLONE_TEMPERATURE", "0.68"))
 TOP_K = int(os.getenv("CLONE_TOP_K", "50"))
 TOP_P = float(os.getenv("CLONE_TOP_P", "0.85"))
 REP_PEN = float(os.getenv("CLONE_REP_PEN", "2.2"))
+DEVICE = os.getenv("CLONE_DEVICE", "cuda").strip() or "cuda"
+MODEL_DIR = os.getenv("CLONE_MODEL_DIR", "").strip()
+USE_FX = os.getenv("VOICE_FX", "1").strip() != "0"
 
 _lock = threading.Lock()
 _tts = None
@@ -36,7 +54,12 @@ def _get_model():
     if _tts is None:
         from TTS.api import TTS
 
-        _tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to("cuda")
+        if MODEL_DIR:
+            d = Path(MODEL_DIR)
+            _tts = TTS(model_path=str(d / "model.pth"), config_path=str(d / "config.json"))
+        else:
+            _tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2")
+        _tts = _tts.to(DEVICE)
     return _tts
 
 
@@ -44,13 +67,16 @@ def _get_latents():
     """Latentes do speaker de referência: calcula uma vez só, economiza ~1s por fala."""
     global _latents
     if _latents is None:
+        missing = [str(p) for p in SPEAKERS if not p.exists()]
+        if missing:
+            raise FileNotFoundError(f"referências de voz não encontradas: {missing}")
         tts = _get_model()
         model = tts.synthesizer.tts_model
         gpt_cond_latent, speaker_embedding = model.get_conditioning_latents(
             audio_path=[str(p) for p in SPEAKERS],
             max_ref_length=30,
             gpt_cond_len=COND_LEN,
-            gpt_cond_chunk_len=6,
+            gpt_cond_chunk_len=COND_CHUNK_LEN,
             sound_norm_refs=True,
         )
         _latents = (gpt_cond_latent, speaker_embedding)
@@ -94,11 +120,13 @@ def stream(text: str):
 
     import voice_fx
 
+    if not (text or "").strip():
+        raise ValueError("texto vazio")
     with _lock:
         tts = _get_model()
         gpt_cond_latent, speaker_embedding = _get_latents()
         model = tts.synthesizer.tts_model
-        fx = voice_fx.StreamFX(24000)
+        fx = voice_fx.StreamFX(24000) if USE_FX else None
         chunks = model.inference_stream(
             text=text,
             language="pt",
@@ -113,7 +141,10 @@ def stream(text: str):
             if isinstance(ch, torch.Tensor):
                 ch = ch.detach().cpu().numpy()
             total += len(ch)
-            yield fx.process(ch)
+            if fx is not None:
+                yield fx.process(ch)
+            else:
+                yield np.asarray(ch, dtype=np.float32).reshape(-1)
             if total >= max_samples:
                 break
 
@@ -125,6 +156,8 @@ def synthesize(text: str, out_path: str) -> None:
 
     import voice_fx
 
+    if not (text or "").strip():
+        raise ValueError("texto vazio")
     with _lock:
         tts = _get_model()
         gpt_cond_latent, speaker_embedding = _get_latents()
@@ -139,5 +172,11 @@ def synthesize(text: str, out_path: str) -> None:
         wav = out["wav"]
         if isinstance(wav, torch.Tensor):
             wav = wav.detach().cpu().numpy()
-        wav = voice_fx.apply_fx(np.asarray(wav, dtype="float32"), 24000)
+        wav = np.asarray(wav, dtype="float32")
+        if USE_FX:
+            wav = voice_fx.apply_fx(wav, 24000)
+        else:
+            peak = float(np.max(np.abs(wav))) if wav.size else 0.0
+            if peak > 0:
+                wav = wav * (0.92 / peak)
         sf.write(out_path, wav, 24000)
